@@ -1,0 +1,19 @@
+# Local runtime configuration. Use chat2responses.config.example.json as a template.
+chat2responses.config.json
+chat2responses.config.json.tmp
+
+# Local environment and secret files.
+.agents
+.env
+.env.*
+!.env.example
+
+# Python generated files.
+__pycache__/
+*.py[cod]
+
+# Local editor and OS metadata.
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

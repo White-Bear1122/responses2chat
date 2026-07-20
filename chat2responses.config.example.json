@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "upstream": "https://api.example.com/v1",
+  "api_key_protected": "",
+  "extra_headers_protected": "",
+  "listen": "127.0.0.1",
+  "port": 8765,
+  "timeout": 600.0,
+  "reasoning_mode": "auto",
+  "max_tokens_field": "auto",
+  "unknown_fields": "drop",
+  "stream_usage": true,
+  "split_think_tags": true,
+  "verify_tls": true,
+  "ignore_proxy_environment": false,
+  "verbose": false,
+  "log_output": true,
+  "auto_start": false,
+  "remember_key": true
+}
