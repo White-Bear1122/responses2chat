@@ -1149,6 +1149,15 @@ class ControlPanel:
         self.enqueue_log(f"代理已启动：{self._local_url(settings)} -> {endpoint}", "INFO")
         if settings.listen not in {"127.0.0.1", "::1", "localhost"}:
             self.enqueue_log(f"当前监听非回环地址：{settings.listen}", "WARNING")
+        try:
+            prefixed = core.sync_codex_model_prefix(True)
+        except Exception as error:
+            self.enqueue_log(f"Codex config.toml 前缀同步失败：{error}", "WARNING")
+        else:
+            if prefixed:
+                self.enqueue_log(
+                    f"Codex config.toml：已为 {', '.join(prefixed)} 加上 c2r- 前缀", "INFO"
+                )
 
     def _serve(self, server: core.CompatibilityServer) -> None:
         try:
@@ -1184,6 +1193,15 @@ class ControlPanel:
                 self.server = None
                 self.server_thread = None
         self._set_running_state(False)
+        try:
+            restored = core.sync_codex_model_prefix(False)
+        except Exception as error:
+            self.enqueue_log(f"Codex config.toml 前缀还原失败：{error}", "WARNING")
+        else:
+            if restored:
+                self.enqueue_log(
+                    f"Codex config.toml：已移除 {', '.join(restored)} 的 c2r- 前缀", "INFO"
+                )
         if announce:
             self.enqueue_log("代理已停止", "INFO")
 
@@ -1334,6 +1352,15 @@ class ControlPanel:
 
 
 def self_test() -> None:
+    import tempfile
+
+    # 让面板启动/停止代理时的 Codex 前缀同步只作用于临时目录，不碰真实配置。
+    codex_home = tempfile.mkdtemp(prefix="c2r-selftest-")
+    previous_codex_home = os.environ.get("CODEX_HOME")
+    os.environ["CODEX_HOME"] = codex_home
+    with open(os.path.join(codex_home, "config.toml"), "w", encoding="utf-8") as handle:
+        handle.write('model = "gpt-5.6-sol"\n')
+
     sample_value = "self-test-value"
     settings = AppSettings(
         upstream="http://127.0.0.1:1/v1",
@@ -1410,6 +1437,8 @@ def self_test() -> None:
     assert panel.log_output_enabled is True
     panel._start_proxy(persist=False)
     assert panel.server is not None
+    with open(os.path.join(codex_home, "config.toml"), "r", encoding="utf-8") as handle:
+        assert 'model = "c2r-gpt-5.6-sol"' in handle.read()
     panel_connection = http.client.HTTPConnection("127.0.0.1", bound_port, timeout=2)
     panel_connection.request("GET", "/healthz")
     panel_response = panel_connection.getresponse()
@@ -1418,6 +1447,12 @@ def self_test() -> None:
     assert panel_response.status == 200
     panel._stop_proxy(announce=False)
     assert panel.server is None
+    with open(os.path.join(codex_home, "config.toml"), "r", encoding="utf-8") as handle:
+        assert 'model = "gpt-5.6-sol"' in handle.read()
+    if previous_codex_home is None:
+        del os.environ["CODEX_HOME"]
+    else:
+        os.environ["CODEX_HOME"] = previous_codex_home
     released = core.CompatibilityServer(
         core.ProxyConfig(
             upstream=settings.upstream,

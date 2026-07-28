@@ -34,6 +34,7 @@ LOGGER = logging.getLogger("chat2responses")
 MAX_REQUEST_BYTES = 64 * 1024 * 1024
 MAX_ERROR_BYTES = 4 * 1024 * 1024
 CHAT_TOOL_NAME_LIMIT = 64
+MODEL_ALIAS_PREFIX = "c2r-"
 
 HOP_BY_HOP_HEADERS = {
     "connection",
@@ -684,8 +685,13 @@ def convert_request(
         )
 
     context = build_tool_context(body)
+    # Codex 0.145 对 gpt-5.6 家族走服务端注入模式，不在请求里带 tools/instructions。
+    # 模型名加 c2r- 前缀可避开该家族判定；转发前剥掉前缀，上游仍收到原始模型名。
+    model_name = str(body["model"])
+    if model_name.startswith(MODEL_ALIAS_PREFIX):
+        model_name = model_name[len(MODEL_ALIAS_PREFIX):]
     result: dict[str, Any] = {
-        "model": body["model"],
+        "model": model_name,
         "messages": input_to_messages(body, context),
         "stream": bool(body.get("stream", False)),
     }
@@ -1583,6 +1589,49 @@ def parse_extra_headers(env_name: str) -> dict[str, str]:
     return {str(key): str(value) for key, value in parsed.items()}
 
 
+CODEX_MODEL_LINE = re.compile(r'^(\s*model\s*=\s*")([^"\r\n]*)(")', re.MULTILINE)
+
+
+def codex_config_file() -> str:
+    home = os.getenv("CODEX_HOME", "").strip()
+    if not home:
+        home = os.path.join(os.path.expanduser("~"), ".codex")
+    return os.path.join(home, "config.toml")
+
+
+def sync_codex_model_prefix(enable: bool, path: str | None = None) -> list[str]:
+    """在 Codex config.toml 中为 gpt-5.6 系列的 model 行加/去 c2r- 前缀。
+
+    只改动 gpt-5.6 开头（或已带 c2r-gpt-5.6 前缀）的 model 值，其余内容
+    逐字节保留；幂等且精确可逆。返回被改动的原模型名列表。
+    """
+    target = path or codex_config_file()
+    try:
+        with open(target, "r", encoding="utf-8", newline="") as handle:
+            text = handle.read()
+    except (OSError, UnicodeDecodeError):
+        return []
+    changed: list[str] = []
+
+    def rewrite(match: re.Match) -> str:
+        name = match.group(2)
+        if enable and name.startswith("gpt-5.6"):
+            changed.append(name)
+            name = MODEL_ALIAS_PREFIX + name
+        elif not enable and name.startswith(MODEL_ALIAS_PREFIX + "gpt-5.6"):
+            changed.append(name)
+            name = name[len(MODEL_ALIAS_PREFIX):]
+        return f"{match.group(1)}{name}{match.group(3)}"
+
+    updated = CODEX_MODEL_LINE.sub(rewrite, text)
+    if changed:
+        temp = target + ".c2r-tmp"
+        with open(temp, "w", encoding="utf-8", newline="") as handle:
+            handle.write(updated)
+        os.replace(temp, target)
+    return changed
+
+
 def build_upstream_endpoint(value: str) -> str:
     parsed = urlsplit(value.strip())
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
@@ -1738,15 +1787,39 @@ class CompatibilityHandler(BaseHTTPRequestHandler):
             chat_body, context, dropped = convert_request(body, self.app.config)
             if dropped and self.app.config.verbose:
                 LOGGER.info("[%s] dropped unknown request fields: %s", request_id, ", ".join(dropped))
+            inbound_tools = body.get("tools")
             LOGGER.info(
-                "[%s] %s -> %s stream=%s messages=%d tools=%d",
+                "[%s] %s -> %s stream=%s messages=%d tools=%d->%d",
                 request_id,
                 body.get("model"),
                 chat_body.get("model"),
                 chat_body.get("stream"),
                 len(chat_body.get("messages", [])),
+                len(inbound_tools) if isinstance(inbound_tools, list) else 0,
                 len(chat_body.get("tools", [])),
             )
+            if self.app.config.verbose:
+                tool_types = (
+                    sorted(
+                        {
+                            str(tool.get("type") or "?") if isinstance(tool, dict) else type(tool).__name__
+                            for tool in inbound_tools
+                        }
+                    )
+                    if isinstance(inbound_tools, list)
+                    else []
+                )
+                LOGGER.info(
+                    "[%s] inbound fields: %s | tool types: %s | roles: %s",
+                    request_id,
+                    ", ".join(sorted(body.keys())),
+                    ", ".join(tool_types) or "-",
+                    ",".join(
+                        str(message.get("role") or "?")
+                        for message in chat_body.get("messages", [])
+                    )
+                    or "-",
+                )
             upstream = self.app.open_upstream(chat_body, self.headers)
             self.handle_upstream(upstream, chat_body, context, request_id)
         except ConversionError as error:
@@ -2022,6 +2095,11 @@ def make_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-split-think-tags", action="store_true")
     parser.add_argument("--insecure", action="store_true", help="Disable upstream TLS verification.")
     parser.add_argument("--no-env-proxy", action="store_true", help="Ignore HTTP(S)_PROXY for upstream requests.")
+    parser.add_argument(
+        "--no-codex-model-sync",
+        action="store_true",
+        help="Do not toggle the c2r- prefix on gpt-5.6 models in Codex config.toml.",
+    )
     parser.add_argument("-v", "--verbose", action="store_true")
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
@@ -2067,6 +2145,33 @@ def self_test() -> None:
     assert chat["messages"][1]["content"] == "hello"
     assert chat["tools"][0]["function"]["parameters"]["type"] == "object"
     assert chat["stream_options"]["include_usage"] is True
+
+    aliased, _, _ = convert_request({**request, "model": "c2r-gpt-5.6-sol"}, config)
+    assert aliased["model"] == "gpt-5.6-sol"
+
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        sample_config = os.path.join(temp_dir, "config.toml")
+        with open(sample_config, "w", encoding="utf-8", newline="") as handle:
+            handle.write(
+                'model = "gpt-5.6-sol"\r\n'
+                'service_tier = "fast"  # 注释保留\r\n'
+                "\r\n"
+                "[profiles.p]\n"
+                'model = "gpt-5.5"\n'
+            )
+        assert sync_codex_model_prefix(True, sample_config) == ["gpt-5.6-sol"]
+        assert sync_codex_model_prefix(True, sample_config) == []
+        with open(sample_config, "r", encoding="utf-8", newline="") as handle:
+            synced = handle.read()
+        assert 'model = "c2r-gpt-5.6-sol"\r\n' in synced
+        assert 'model = "gpt-5.5"\n' in synced
+        assert "# 注释保留" in synced
+        assert sync_codex_model_prefix(False, sample_config) == ["c2r-gpt-5.6-sol"]
+        assert sync_codex_model_prefix(False, sample_config) == []
+        with open(sample_config, "r", encoding="utf-8", newline="") as handle:
+            assert 'model = "gpt-5.6-sol"\r\n' in handle.read()
 
     state = ChatStreamState("chat-model", context, True)
     chunks = [
@@ -2186,12 +2291,21 @@ def main(argv: list[str] | None = None) -> int:
         public_upstream(server.upstream_endpoint),
     )
     LOGGER.info("Stop with Ctrl+C; health: http://%s:%s/healthz", config.listen, config.port)
+    codex_model_sync = not args.no_codex_model_sync
+    if codex_model_sync:
+        prefixed = sync_codex_model_prefix(True)
+        if prefixed:
+            LOGGER.info("Codex config.toml: added %s prefix to %s", MODEL_ALIAS_PREFIX, ", ".join(prefixed))
     try:
         server.serve_forever(poll_interval=0.25)
     except KeyboardInterrupt:
         LOGGER.info("Stopping")
     finally:
         server.server_close()
+        if codex_model_sync:
+            restored = sync_codex_model_prefix(False)
+            if restored:
+                LOGGER.info("Codex config.toml: removed %s prefix from %s", MODEL_ALIAS_PREFIX, ", ".join(restored))
     return 0
 
 

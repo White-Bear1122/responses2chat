@@ -1,7 +1,8 @@
 # Codex CLI 配置（手工维护）
 
 此文件只保存可编辑的 Codex 配置示例。Chat2Responses 控制面板不联网查询 Codex
-配置格式，不读取或修改 Codex 的配置文件，也不会执行本页中的命令。
+配置格式，不执行本页中的命令。对 Codex 配置文件唯一的自动改动是：代理启动/停止
+时为 `config.toml` 中 gpt-5.6 系列的 `model` 行加上/移除 `c2r-` 前缀（见下文）。
 
 下面的写法已用 Codex CLI `0.144.6` 验证。以后若 Codex 的 provider 配置格式有变化，
 直接手工修改本文件即可。
@@ -53,6 +54,19 @@ requires_openai_auth = false
 ```
 
 上游 API Key 只配置在 Chat2Responses 控制面板中，不需要写入 Codex 配置。
+
+## gpt-5.6 系列模型：`c2r-` 前缀自动管理
+
+Codex CLI 0.145 起，模型名以 `gpt-5.6` 开头时客户端不再携带工具和系统提示词
+（详见 README「gpt-5.6 系列模型」一节）。config.toml 里直接配置真实模型名即可：
+
+```toml
+model = "gpt-5.6-sol"
+```
+
+代理启动时会自动把它改写成 `c2r-gpt-5.6-sol`（让 Codex 客户端自己带上工具），
+转发时还原为 `gpt-5.6-sol` 发给上游，代理停止时把配置改回原样。**改名发生在
+Codex 读取配置之前才生效：先启动代理，再启动 Codex。** 其它模型名不受影响。
 
 ## 本地检查
 

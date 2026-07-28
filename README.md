@@ -5,8 +5,9 @@
 
 Codex CLI 仍按 Responses API 请求 `/v1/responses`，本工具在本机把请求转换为上游
 `/chat/completions`，再把普通 JSON、流式 SSE、工具调用、usage 和错误转换回
-Responses 格式。默认只监听 `127.0.0.1`，不会自动修改 `~/.codex/config.toml`，
-也不会联网查询 Codex 配置格式。
+Responses 格式。默认只监听 `127.0.0.1`，不会联网查询 Codex 配置格式。对
+`~/.codex/config.toml` 只有一处自动改动：启动/停止时为 gpt-5.6 系列的 `model`
+行加上/移除 `c2r-` 前缀（详见下文，可用 `--no-codex-model-sync` 关闭）。
 
 ## 依赖与启动
 
@@ -41,7 +42,7 @@ pythonw .\chat2responses_gui.py
 配置文件。配置文件中不会保存明文 Key。
 
 Codex CLI 的手工配置示例单独放在 [CODEX_CONFIG.md](CODEX_CONFIG.md)。控制面板只会打开
-该文件供查看，不执行其中命令，也不会修改任何 Codex 文件。
+该文件供查看，不执行其中命令；除上文的 gpt-5.6 前缀同步外，不修改任何 Codex 文件。
 
 ## 面板控件说明
 
@@ -139,6 +140,31 @@ $env:CHAT2RESPONSES_HEADERS_JSON = '{"HTTP-Referer":"https://example.test"}'
 Responses 的 `previous_response_id`、`conversation`、`prompt`、
 `context_management` 没有无损的 Chat 等价物，收到时会返回明确的 400，而不是静默丢失上下文。
 Codex CLI 当前 HTTP 路径发送完整 `input`，正常使用不会依赖这些字段。
+
+## gpt-5.6 系列模型：`c2r-` 模型名前缀
+
+Codex CLI 0.145 起，模型名以 `gpt-5.6` 开头会被判定为官方 gpt-5.6 家族，改走
+"服务端注入"模式：请求里不再携带 `tools` 和顶层 `instructions`（由 OpenAI 官方
+后端在服务端注入）。转发到 Chat Completions 上游时模型收不到任何工具定义，
+只能纯文字对话。
+
+解决方式是给发往上游前的模型名保留原样、只让 Codex 侧的模型名避开家族判定。
+代理会自动完成这件事：
+
+- **启动时**（CLI 启动或面板"启动代理"）：自动把 `~/.codex/config.toml` 中
+  `gpt-5.6` 开头的 `model` 值改为 `c2r-` 前缀形式（如 `c2r-gpt-5.6-sol`），
+  Codex 因此落到未知模型家族，客户端自行携带完整 `instructions` 和工具集；
+- **转发时**：剥掉 `c2r-` 前缀，上游收到的 `model` 仍是 `gpt-5.6-sol`；
+- **停止时**（Ctrl+C、CLI 退出或面板"停止代理"/关闭面板）：自动把前缀移除，
+  配置恢复原样。
+
+同步逻辑只改动 `gpt-5.6` 系列的 `model` 行（含 `[profiles.*]` 内的），其余内容
+逐字节保留，幂等且可重复执行；尊重 `CODEX_HOME` 环境变量。若代理进程被强制
+杀死来不及还原，再次启动/停止一轮即可自动纠正，或手工删掉前缀。CLI 可用
+`--no-codex-model-sync` 关闭自动同步，改为手工维护前缀。
+
+请求头、凭证与其余参数保持原有透传行为，上游感知不到任何差异。模型名不以
+`c2r-` 开头时转发行为完全不变。
 
 ## 可控参数
 
